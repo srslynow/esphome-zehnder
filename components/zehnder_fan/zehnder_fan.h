@@ -53,6 +53,7 @@ enum FrameType : uint8_t {
     FRAME_NETWORK_JOIN_ACCEPTED = 0x0B,
     FRAME_NETWORK_JOIN_ACK = 0x0C,
     FRAME_QUERY_NETWORK = 0x0D,
+    FRAME_QUERY_DEVICE = 0x10,
 };
 
 enum FanSpeed : uint8_t {
@@ -155,6 +156,7 @@ private:
 
 enum class OperationType : uint8_t {
     SET_SPEED,
+    QUERY,
     PAIRING,
 };
 
@@ -163,6 +165,8 @@ struct OperationResult {
     bool success;
     /// Only set for a successful pairing.
     std::optional<FanPairingInfo> pairing_info;
+    /// Current fan speed reported by the unit after a query (0=auto/off, 1-4=speed levels).
+    std::optional<uint8_t> reported_speed;
 };
 
 /// Non-blocking implementation of the Zehnder RF protocol. Start an operation, then call
@@ -176,6 +180,7 @@ public:
     /// Both return false (and do nothing) when another operation is still in progress.
     bool start_pairing();
     bool start_set_speed(const FanPairingInfo &pairing_info, FanSpeed speed, uint8_t timer_minutes = 0);
+    bool start_query(const FanPairingInfo &pairing_info);
 
     /// Advance the state machine. Returns the result once, when an operation finishes.
     std::optional<OperationResult> loop();
@@ -184,6 +189,7 @@ private:
     enum class Step : uint8_t {
         IDLE,
         SET_SPEED,
+        QUERY,
         PAIRING_DISCOVER,  // Ask units that are open for pairing to announce themselves
         PAIRING_JOIN,      // Ask the unit that answered to let us join its network
         PAIRING_CONFIRM,   // Acknowledge that we joined
@@ -263,6 +269,7 @@ protected:
     /// Request that is being sent right now.
     std::optional<Target> active_target_;
     bool pairing_requested_{false};
+    uint32_t last_query_ms_{0};
 };
 
 } // namespace zehnder_fan
