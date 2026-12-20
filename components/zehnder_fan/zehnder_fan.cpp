@@ -24,6 +24,7 @@ static constexpr uint8_t NRF905_R_RX_PAYLOAD = 0x24;
 static constexpr uint32_t PAIRING_PREFERENCE_VERSION = 0x5A464E31;  // "ZFN1"
 
 static constexpr int SPEED_COUNT = 4;
+static constexpr uint32_t QUERY_INTERVAL_MS = 60000;
 
 static std::array<uint8_t, 4> to_little_endian(uint32_t value) {
     return {static_cast<uint8_t>(value), static_cast<uint8_t>(value >> 8), static_cast<uint8_t>(value >> 16),
@@ -199,6 +200,20 @@ bool ZehnderFanProtocol::start_set_speed(const FanPairingInfo &pairing_info, Fan
     return true;
 }
 
+bool ZehnderFanProtocol::start_query(const FanPairingInfo &pairing_info) {
+    if (this->is_busy()) {
+        return false;
+    }
+
+    this->peer_ = pairing_info;
+    this->radio_.set_network_address(pairing_info.network_id);
+    const Frame frame(DEVICE_TYPE_MAIN_UNIT, pairing_info.main_unit_id, DEVICE_TYPE_REMOTE_CONTROL,
+                      pairing_info.my_device_id, FRAME_QUERY_DEVICE);
+    // A query is read-only. One unanswered attempt must not hold up user commands.
+    this->begin_step_(Step::QUERY, frame, 1);
+    return true;
+}
+
 std::optional<OperationResult> ZehnderFanProtocol::loop() {
     if (!this->is_busy()) {
         return std::nullopt;
@@ -256,6 +271,19 @@ std::optional<OperationResult> ZehnderFanProtocol::handle_frame_(const Frame &fr
             if (frame.type() == FRAME_FAN_SETTINGS && for_me) {
                 ESP_LOGD(TAG, "Unit acknowledged: speed %u, voltage %u%%.", frame.parameter(0), frame.parameter(1));
                 return this->finish_(true);
+            }
+            break;
+
+        case Step::QUERY:
+            if (frame.type() == FRAME_FAN_SETTINGS && for_me &&
+                frame.is_from(this->peer_.main_unit_type, this->peer_.main_unit_id) && frame.bytes()[6] >= 1) {
+                const uint8_t speed = frame.parameter(0);
+                if (speed <= FAN_SPEED_MAX) {
+                    ESP_LOGD(TAG, "Query response: current speed %u.", speed);
+                    auto result = this->finish_(true);
+                    result.reported_speed = speed;
+                    return result;
+                }
             }
             break;
 
@@ -328,7 +356,13 @@ std::optional<OperationResult> ZehnderFanProtocol::handle_timeout_() {
 
 OperationResult ZehnderFanProtocol::finish_(bool success) {
     OperationResult result{};
-    result.type = this->step_ == Step::SET_SPEED ? OperationType::SET_SPEED : OperationType::PAIRING;
+    if (this->step_ == Step::SET_SPEED) {
+        result.type = OperationType::SET_SPEED;
+    } else if (this->step_ == Step::QUERY) {
+        result.type = OperationType::QUERY;
+    } else {
+        result.type = OperationType::PAIRING;
+    }
     result.success = success;
     if (success && result.type == OperationType::PAIRING) {
         result.pairing_info = this->peer_;
@@ -356,6 +390,8 @@ void ZehnderFanComponent::setup() {
     }
 
     this->load_pairing_info_();
+    // Query once shortly after boot, then at a low rate to keep Home Assistant in sync.
+    this->last_query_ms_ = millis() - QUERY_INTERVAL_MS;
 
     // The unit keeps running at its last speed while we reboot, so only restore what we
     // know about it; nothing is transmitted here.
@@ -468,6 +504,15 @@ void ZehnderFanComponent::start_next_operation_() {
         }
     }
 
+    if (this->pairing_info_.has_value() && millis() - this->last_query_ms_ >= QUERY_INTERVAL_MS) {
+        this->last_query_ms_ = millis();
+        if (this->protocol_.start_query(*this->pairing_info_)) {
+            ESP_LOGD(TAG, "Querying current fan settings.");
+            this->high_freq_.start();
+            return;
+        }
+    }
+
     this->high_freq_.stop();
 }
 
@@ -487,6 +532,22 @@ void ZehnderFanComponent::handle_result_(const OperationResult &result) {
             this->publish_state();
             break;
         }
+
+        case OperationType::QUERY:
+            if (result.success && result.reported_speed.has_value()) {
+                const uint8_t reported = *result.reported_speed;
+                if (reported == FAN_SPEED_AUTO) {
+                    this->state = false;
+                } else if (reported <= FAN_SPEED_MAX) {
+                    this->state = true;
+                    this->speed = reported;
+                }
+                ESP_LOGD(TAG, "Home Assistant state synchronized from unit (speed %u).", reported);
+                this->publish_state();
+            } else {
+                ESP_LOGD(TAG, "No valid fan-settings reply to query; keeping last known state.");
+            }
+            break;
 
         case OperationType::PAIRING:
             if (result.success && result.pairing_info.has_value()) {
