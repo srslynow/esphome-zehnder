@@ -53,7 +53,7 @@ its list of remotes.
   new request arrives while an earlier one is still being sent, the newest one wins.
 - After a restart the last known state is shown again; nothing is sent to the unit. Change this
   with the standard `restore_mode` option.
-- Changes made with another remote control are not detected.
+- Changes made with another remote control are detected.
 - `id(ventilation_fan).set_speed_with_timer(speed, minutes)` runs at a speed (1-4) for a number
   of minutes, after which the unit returns to its previous speed by itself. The state of the fan
   entity is not changed by this.
