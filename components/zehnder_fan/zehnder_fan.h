@@ -6,6 +6,7 @@
 #include "esphome/core/preferences.h"
 #include "esphome/components/spi/spi.h"
 #include "esphome/components/fan/fan.h"
+#include "esphome/components/binary_sensor/binary_sensor.h"
 
 #include <array>
 #include <cstddef>
@@ -232,11 +233,15 @@ public:
 
     fan::FanTraits get_traits() override;
 
+    void set_speed_count(int speed_count) { this->speed_count_ = speed_count; }
+    void set_connected_sensor(binary_sensor::BinarySensor *sensor) { this->connected_sensor_ = sensor; }
+    void set_failure_threshold(uint8_t threshold) { this->failure_threshold_ = threshold; }
+
     /// Discover a unit that is open for pairing (just powered on) and join its network.
     void start_pairing();
     /// Forget the unit we are paired with.
     void clear_pairing();
-    /// Run at `speed` (1-4) for `minutes`, after which the unit returns to its previous speed
+    /// Run at `speed` (1-speed_count) for `minutes`, after which the unit returns to its previous speed
     /// by itself. The state of the fan entity is left untouched.
     void set_speed_with_timer(int speed, uint8_t minutes);
 
@@ -252,6 +257,8 @@ protected:
 
     void start_next_operation_();
     void handle_result_(const OperationResult &result);
+    void record_comm_result_(bool success);
+    void publish_connection_state_(bool connected);
 
     void load_pairing_info_();
     std::optional<FanPairingInfo> load_legacy_pairing_info_();
@@ -260,6 +267,7 @@ protected:
     NRF905Controller *radio_;
     ZehnderFanProtocol protocol_;
     HighFrequencyLoopRequester high_freq_;
+    binary_sensor::BinarySensor *connected_sensor_{nullptr};
 
     ESPPreferenceObject pairing_pref_;
     std::optional<FanPairingInfo> pairing_info_;
@@ -270,6 +278,9 @@ protected:
     std::optional<Target> active_target_;
     bool pairing_requested_{false};
     uint32_t last_query_ms_{0};
+    int speed_count_{4};
+    uint8_t failure_threshold_{3};
+    uint8_t consecutive_failures_{0};
 };
 
 } // namespace zehnder_fan

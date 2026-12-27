@@ -23,7 +23,6 @@ static constexpr uint8_t NRF905_R_RX_PAYLOAD = 0x24;
 // Distinguishes the pairing preference from the fan state preference of the same entity.
 static constexpr uint32_t PAIRING_PREFERENCE_VERSION = 0x5A464E31;  // "ZFN1"
 
-static constexpr int SPEED_COUNT = 4;
 static constexpr uint32_t QUERY_INTERVAL_MS = 60000;
 
 static std::array<uint8_t, 4> to_little_endian(uint32_t value) {
@@ -397,6 +396,9 @@ void ZehnderFanComponent::setup() {
     // know about it; nothing is transmitted here.
     if (auto restore = this->restore_state_()) {
         restore->apply(*this);
+        if (this->speed > this->speed_count_) {
+            this->speed = this->speed_count_;
+        }
     }
 }
 
@@ -412,6 +414,9 @@ void ZehnderFanComponent::loop() {
 void ZehnderFanComponent::dump_config() {
     LOG_FAN("", "Zehnder Fan", this);
     this->radio_->dump_config();
+    ESP_LOGCONFIG(TAG, "  Speed count: %d", this->speed_count_);
+    LOG_BINARY_SENSOR("  ", "Connection Status", this->connected_sensor_);
+    ESP_LOGCONFIG(TAG, "  Failure threshold: %u", this->failure_threshold_);
     if (this->pairing_info_.has_value()) {
         ESP_LOGCONFIG(TAG, "  Paired Network ID: 0x%08" PRIX32, this->pairing_info_->network_id);
         ESP_LOGCONFIG(TAG, "  Paired Unit ID: 0x%02X", this->pairing_info_->main_unit_id);
@@ -425,8 +430,8 @@ void ZehnderFanComponent::dump_config() {
 }
 
 fan::FanTraits ZehnderFanComponent::get_traits() {
-    // Speed levels: Low, Medium, High, Max. No oscillation or direction.
-    return fan::FanTraits(false, true, false, SPEED_COUNT);
+    // Speed levels: 1..speed_count (3 or 4). No oscillation or direction.
+    return fan::FanTraits(false, true, false, this->speed_count_);
 }
 
 void ZehnderFanComponent::control(const fan::FanCall &call) {
@@ -450,7 +455,7 @@ void ZehnderFanComponent::control(const fan::FanCall &call) {
     if (call.get_speed().has_value()) {
         target.speed = *call.get_speed();
     }
-    target.speed = std::clamp(target.speed, 1, SPEED_COUNT);
+    target.speed = std::clamp(target.speed, 1, this->speed_count_);
 
     // Sent from loop() as soon as the radio is free; replaces any request that is still waiting.
     this->queued_target_ = target;
@@ -466,6 +471,8 @@ void ZehnderFanComponent::clear_pairing() {
     this->save_pairing_info_(FanPairingInfo{});
     this->pairing_info_.reset();
     this->queued_target_.reset();
+    this->consecutive_failures_ = 0;
+    this->publish_connection_state_(false);
     ESP_LOGI(TAG, "Pairing cleared.");
 }
 
@@ -478,7 +485,7 @@ void ZehnderFanComponent::set_speed_with_timer(int speed, uint8_t minutes) {
         ESP_LOGW(TAG, "Ignoring timer of 0 minutes.");
         return;
     }
-    this->queued_target_ = Target{true, std::clamp(speed, 1, SPEED_COUNT), minutes};
+    this->queued_target_ = Target{true, std::clamp(speed, 1, this->speed_count_), minutes};
 }
 
 void ZehnderFanComponent::start_next_operation_() {
@@ -524,9 +531,13 @@ void ZehnderFanComponent::handle_result_(const OperationResult &result) {
 
             if (!result.success) {
                 ESP_LOGW(TAG, "Failed to set fan speed.");
-            } else if (target.has_value() && target->timer_minutes == 0) {
-                this->state = target->state;
-                this->speed = target->speed;
+                this->record_comm_result_(false);
+            } else {
+                if (target.has_value() && target->timer_minutes == 0) {
+                    this->state = target->state;
+                    this->speed = target->speed;
+                }
+                this->record_comm_result_(true);
             }
             // Also published on failure, so Home Assistant falls back to the last known state.
             this->publish_state();
@@ -538,14 +549,21 @@ void ZehnderFanComponent::handle_result_(const OperationResult &result) {
                 const uint8_t reported = *result.reported_speed;
                 if (reported == FAN_SPEED_AUTO) {
                     this->state = false;
-                } else if (reported <= FAN_SPEED_MAX) {
+                } else if (reported <= this->speed_count_) {
                     this->state = true;
                     this->speed = reported;
+                } else if (reported <= FAN_SPEED_MAX) {
+                    ESP_LOGW(TAG, "Unit reported speed %u above configured speed_count %d; clamping.",
+                             reported, this->speed_count_);
+                    this->state = true;
+                    this->speed = this->speed_count_;
                 }
                 ESP_LOGD(TAG, "Home Assistant state synchronized from unit (speed %u).", reported);
+                this->record_comm_result_(true);
                 this->publish_state();
             } else {
                 ESP_LOGD(TAG, "No valid fan-settings reply to query; keeping last known state.");
+                this->record_comm_result_(false);
             }
             break;
 
@@ -553,6 +571,7 @@ void ZehnderFanComponent::handle_result_(const OperationResult &result) {
             if (result.success && result.pairing_info.has_value()) {
                 this->pairing_info_ = result.pairing_info;
                 this->save_pairing_info_(*result.pairing_info);
+                this->record_comm_result_(true);
                 ESP_LOGI(TAG, "Paired with unit 0x%02X on network 0x%08" PRIX32 " (my device ID: 0x%02X).",
                          result.pairing_info->main_unit_id, result.pairing_info->network_id,
                          result.pairing_info->my_device_id);
@@ -560,6 +579,36 @@ void ZehnderFanComponent::handle_result_(const OperationResult &result) {
                 ESP_LOGE(TAG, "Pairing failed. Is the unit open for pairing (just powered on)?");
             }
             break;
+    }
+}
+
+void ZehnderFanComponent::record_comm_result_(bool success) {
+    if (success) {
+        if (this->consecutive_failures_ >= this->failure_threshold_) {
+            ESP_LOGI(TAG, "RF connection restored after %u consecutive failures.", this->consecutive_failures_);
+        }
+        this->consecutive_failures_ = 0;
+        this->publish_connection_state_(true);
+        return;
+    }
+
+    if (this->consecutive_failures_ < UINT8_MAX) {
+        this->consecutive_failures_++;
+    }
+    if (this->consecutive_failures_ == this->failure_threshold_) {
+        ESP_LOGW(TAG, "RF connection marked unhealthy after %u consecutive failures.", this->consecutive_failures_);
+    }
+    if (this->consecutive_failures_ >= this->failure_threshold_) {
+        this->publish_connection_state_(false);
+    }
+}
+
+void ZehnderFanComponent::publish_connection_state_(bool connected) {
+    if (this->connected_sensor_ == nullptr) {
+        return;
+    }
+    if (!this->connected_sensor_->has_state() || this->connected_sensor_->state != connected) {
+        this->connected_sensor_->publish_state(connected);
     }
 }
 
